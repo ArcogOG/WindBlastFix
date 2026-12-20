@@ -1,0 +1,17 @@
+name: WindBlastFix
+version: 1.0.0
+main: com.custom.windblastfix.WindBlastFixPlugin
+api-version: '26.3'
+author: Arcog
+description: Prevents Blast Protection from reducing Wind Charge and Mace Wind Burst knockback.
+
+commands:
+  windblastfix:
+    description: WindBlastFix admin command
+    usage: /windblastfix update
+    permission: windblastfix.admin
+
+permissions:
+  windblastfix.admin:
+    description: Allows updating WindBlastFix
+    default: op
