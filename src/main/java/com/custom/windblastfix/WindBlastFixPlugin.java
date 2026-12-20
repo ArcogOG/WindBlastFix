@@ -1,10 +1,14 @@
 package com.custom.windblastfix;
 
+import io.papermc.paper.event.entity.EntityKnockbackEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
+import org.bukkit.attribute.AttributeModifier;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.enchantments.Enchantment;
@@ -15,11 +19,11 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.ExplosionPrimeEvent;
 import org.bukkit.event.entity.ProjectileHitEvent;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.PlayerInventory;
-import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -31,6 +35,7 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -39,7 +44,9 @@ import java.util.UUID;
 
 public final class WindBlastFixPlugin extends JavaPlugin implements Listener {
 
-    private final Map<UUID, List<ItemStack>> savedArmor = new HashMap<>();
+    private record SavedResistance(double baseValue, List<AttributeModifier> modifiers) {}
+
+    private final Map<UUID, SavedResistance> activeOverrides = new HashMap<>();
 
     @Override
     public void onEnable() {
@@ -48,114 +55,116 @@ public final class WindBlastFixPlugin extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
-        for (UUID uuid : List.copyOf(savedArmor.keySet())) {
+        for (UUID uuid : List.copyOf(activeOverrides.keySet())) {
             Player player = Bukkit.getPlayer(uuid);
             if (player != null) {
-                restoreArmor(player);
+                restoreResistance(player);
             }
         }
-        savedArmor.clear();
+        activeOverrides.clear();
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onProjectileHit(ProjectileHitEvent event) {
         if (event.getEntity() instanceof WindCharge charge) {
-            stripNearbyPlayers(charge.getLocation(), 5.0);
+            neutralizeNearby(charge.getLocation(), 6.0);
         }
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onExplosionPrime(ExplosionPrimeEvent event) {
         if (event.getEntity() instanceof WindCharge charge) {
-            stripNearbyPlayers(charge.getLocation(), 5.0);
+            neutralizeNearby(charge.getLocation(), 6.0);
         }
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
-    public void onMaceWindBurst(EntityDamageByEntityEvent event) {
-        if (!(event.getDamager() instanceof Player attacker)) {
-            return;
+    public void onEntityExplode(EntityExplodeEvent event) {
+        if (event.getEntity() instanceof WindCharge charge) {
+            neutralizeNearby(charge.getLocation(), 6.0);
         }
-        ItemStack weapon = attacker.getInventory().getItemInMainHand();
-        if (weapon.getType() != Material.MACE) {
-            return;
-        }
-        if (!weapon.containsEnchantment(Enchantment.WIND_BURST)) {
-            return;
-        }
-        stripNearbyPlayers(event.getEntity().getLocation(), 6.5);
     }
 
-    private void stripNearbyPlayers(Location center, double radius) {
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onEntityDamage(EntityDamageEvent event) {
+        if (event.getEntity() instanceof Player victim && event.getDamageSource().getCausingEntity() instanceof WindCharge) {
+            zeroExplosionKnockbackResistance(victim);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onEntityDamageByEntity(EntityDamageByEntityEvent event) {
+        if (event.getDamager() instanceof WindCharge) {
+            if (event.getEntity() instanceof Player victim) {
+                zeroExplosionKnockbackResistance(victim);
+            }
+            return;
+        }
+        if (event.getDamager() instanceof Player attacker) {
+            ItemStack weapon = attacker.getInventory().getItemInMainHand();
+            if (weapon.getType() == Material.MACE && weapon.containsEnchantment(Enchantment.WIND_BURST)) {
+                neutralizeNearby(event.getEntity().getLocation(), 7.0);
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onEntityKnockback(EntityKnockbackEvent event) {
+        if (!(event.getEntity() instanceof Player victim)) {
+            return;
+        }
+        EntityKnockbackEvent.Cause cause = event.getCause();
+        if (cause == EntityKnockbackEvent.Cause.EXPLOSION || cause == EntityKnockbackEvent.Cause.ENTITY_ATTACK) {
+            if (activeOverrides.containsKey(victim.getUniqueId())) {
+                zeroExplosionKnockbackResistance(victim);
+            }
+        }
+    }
+
+    private void neutralizeNearby(Location center, double radius) {
         if (center.getWorld() == null) {
             return;
         }
         for (Entity nearby : center.getWorld().getNearbyEntities(center, radius, radius, radius)) {
             if (nearby instanceof Player player) {
-                stripBlastProtForPlayer(player);
+                zeroExplosionKnockbackResistance(player);
             }
         }
     }
-    private void stripBlastProtForPlayer(Player player) {
+
+    private void zeroExplosionKnockbackResistance(Player player) {
+        AttributeInstance attr = player.getAttribute(Attribute.EXPLOSION_KNOCKBACK_RESISTANCE);
+        if (attr == null) {
+            return;
+        }
         UUID uuid = player.getUniqueId();
-        if (savedArmor.containsKey(uuid)) {
-            return;
+        if (!activeOverrides.containsKey(uuid)) {
+            List<AttributeModifier> existing = new ArrayList<>(attr.getModifiers());
+            activeOverrides.put(uuid, new SavedResistance(attr.getBaseValue(), existing));
+            Bukkit.getScheduler().runTask(this, () -> restoreResistance(player));
         }
-        PlayerInventory inv = player.getInventory();
-        List<ItemStack> snapshot = Arrays.asList(
-                cloneOrNull(inv.getHelmet()),
-                cloneOrNull(inv.getChestplate()),
-                cloneOrNull(inv.getLeggings()),
-                cloneOrNull(inv.getBoots())
-        );
-
-        boolean modified = false;
-        for (ItemStack piece : snapshot) {
-            if (piece != null && piece.containsEnchantment(Enchantment.BLAST_PROTECTION)) {
-                modified = true;
-                break;
-            }
+        attr.setBaseValue(0.0);
+        for (AttributeModifier mod : List.copyOf(attr.getModifiers())) {
+            attr.removeModifier(mod);
         }
-        if (!modified) {
-            return;
-        }
-
-        savedArmor.put(uuid, snapshot);
-        inv.setHelmet(withoutBlastProt(snapshot.get(0)));
-        inv.setChestplate(withoutBlastProt(snapshot.get(1)));
-        inv.setLeggings(withoutBlastProt(snapshot.get(2)));
-        inv.setBoots(withoutBlastProt(snapshot.get(3)));
-
-        Bukkit.getScheduler().runTask(this, () -> restoreArmor(player));
     }
 
-    private void restoreArmor(Player player) {
-        List<ItemStack> snapshot = savedArmor.remove(player.getUniqueId());
-        if (snapshot == null || !player.isOnline()) {
+    private void restoreResistance(Player player) {
+        SavedResistance saved = activeOverrides.remove(player.getUniqueId());
+        if (saved == null || !player.isOnline()) {
             return;
         }
-        PlayerInventory inv = player.getInventory();
-        inv.setHelmet(snapshot.get(0));
-        inv.setChestplate(snapshot.get(1));
-        inv.setLeggings(snapshot.get(2));
-        inv.setBoots(snapshot.get(3));
-    }
-
-    private ItemStack cloneOrNull(ItemStack item) {
-        return item == null ? null : item.clone();
-    }
-
-    private ItemStack withoutBlastProt(ItemStack item) {
-        if (item == null) {
-            return null;
+        AttributeInstance attr = player.getAttribute(Attribute.EXPLOSION_KNOCKBACK_RESISTANCE);
+        if (attr == null) {
+            return;
         }
-        ItemStack copy = item.clone();
-        ItemMeta meta = copy.getItemMeta();
-        if (meta != null && meta.hasEnchant(Enchantment.BLAST_PROTECTION)) {
-            meta.removeEnchant(Enchantment.BLAST_PROTECTION);
-            copy.setItemMeta(meta);
+        attr.setBaseValue(saved.baseValue());
+        for (AttributeModifier mod : List.copyOf(attr.getModifiers())) {
+            attr.removeModifier(mod);
         }
-        return copy;
+        for (AttributeModifier mod : saved.modifiers()) {
+            attr.addModifier(mod);
+        }
     }
 
     @Override
